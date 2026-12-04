@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Runs inside android-emulator-runner on a FRESH emulator:
+# install Bluesky -> spoof device -> put the saved session back -> check it is still logged in.
+set -uo pipefail
+source scripts/common.sh
+mkdir -p screenshots
+PKG=xyz.blueskyweb.app
+ARCHIVE=session/bluesky-session.tar.zst
+[ -s "$ARCHIVE" ] || { echo "ABORT: $ARCHIVE missing"; exit 1; }
+
+bash scripts/install-bluesky.sh 2>&1 | tee screenshots/install_log.txt
+[ "${PIPESTATUS[0]}" -eq 0 ] || { echo "ABORT: Bluesky install failed"; exit 1; }
+
+bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt
+[ "${PIPESTATUS[0]}" -eq 0 ] || { echo "ABORT: spoof failed"; exit 1; }
+GOT="$(adb shell getprop ro.product.model | tr -d '\r')"
+[ "$GOT" = "$DEVICE_MODEL" ] || { echo "ABORT: model is '$GOT', expected '$DEVICE_MODEL'"; exit 1; }
+echo "$GOT" > screenshots/model_after_restore.txt
+
+adb shell wm size "${SCREEN_W}x${SCREEN_H}"
+adb shell wm density "${SCREEN_DPI}"
+
+# --- put the saved app data back ---
+adb root >/dev/null 2>&1; sleep 3
+wait_ready || { echo "ABORT: emulator not ready after adb root"; exit 1; }
+adb shell am force-stop "$PKG"
+UID_NEW="$(adb shell stat -c %u "/data/data/$PKG" | tr -d '\r')"
+[ -n "$UID_NEW" ] || { echo "ABORT: cannot read app uid"; exit 1; }
+log "app uid on this emulator: $UID_NEW"
+
+zstd -dc "$ARCHIVE" > /tmp/session.tar
+adb push /tmp/session.tar /data/local/tmp/session.tar
+adb shell "rm -rf /data/data/$PKG/* && tar -xf /data/local/tmp/session.tar -C /data/data && rm -f /data/local/tmp/session.tar" \
+  || { echo "ABORT: extracting session failed"; exit 1; }
+# the uid differs between emulators, so fix ownership + SELinux labels
+adb shell "chown -R $UID_NEW:$UID_NEW /data/data/$PKG && restorecon -R /data/data/$PKG"
+adb shell sync
+log "session restored into /data/data/$PKG"
+
+# opens the app; if the saved session is still valid it just reports 'logged in',
+# otherwise it logs in again with the password from the CSV
+python3 blueskyworkflow/bsky_ui.py login screenshots
+RC=$?
+echo "session check: $(cat screenshots/login_reason.txt 2>/dev/null)"
+adb shell am force-stop "$PKG"
+exit $RC
