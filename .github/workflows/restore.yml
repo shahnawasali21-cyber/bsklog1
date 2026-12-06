@@ -1,4 +1,4 @@
-name: Bluesky - Restore sessions for logged-in accounts
+name: Bluesky - Restore sessions and post videos
 
 on:
   workflow_dispatch:
@@ -16,6 +16,18 @@ on:
           - "33"
           - "34"
           - "35"
+      post_videos:
+        description: "Post the assigned creator's videos after restoring"
+        type: boolean
+        default: true
+      max_videos:
+        description: "Max videos per account this run (0 = all pending)"
+        required: false
+        default: "0"
+      retry_failed:
+        description: "Also retry videos whose status is failed"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -25,6 +37,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rows: ${{ steps.p.outputs.rows }}
+    env:
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+      RETRY_FAILED: ${{ github.event.inputs.retry_failed || 'false' }}
     steps:
       - uses: actions/checkout@v4
       - name: List accounts marked logged in
@@ -35,13 +50,20 @@ jobs:
           ROWS="$(python3 blueskyworkflow/csvtool.py pending --mode loggedin --limit "$LIMIT")"
           echo "Row numbers to restore: $ROWS"
           echo "rows=$ROWS" >> "$GITHUB_OUTPUT"
+      - name: Assign next creator to each logged-in account (Google Sheet)
+        if: ${{ github.event.inputs.post_videos != 'false' }}
+        env:
+          LIMIT: ${{ github.event.inputs.limit || '0' }}
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheets.py assign --limit "$LIMIT"
 
   restore:
     needs: prepare
     if: needs.prepare.outputs.rows != '[]'
-    name: Restore row ${{ matrix.idx }}
+    name: Restore + post row ${{ matrix.idx }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -53,6 +75,10 @@ jobs:
       MEGA_FILE: blueskyapk/bluesky-backup.zip
       MEGA_BACKUP_DIR: blueskybackup
       API_LEVEL: ${{ github.event.inputs.api_level || '33' }}
+      POST_VIDEOS: ${{ github.event.inputs.post_videos || 'true' }}
+      MAX_VIDEOS: ${{ github.event.inputs.max_videos || '0' }}
+      RETRY_FAILED: ${{ github.event.inputs.retry_failed || 'false' }}
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
 
     steps:
       - name: Checkout
@@ -73,6 +99,12 @@ jobs:
         run: |
           curl -fsSL https://rclone.org/install.sh | sudo bash
           rclone version
+
+      - name: Install posting tools (yt-dlp, gspread, ffmpeg)
+        if: ${{ env.POST_VIDEOS == 'true' }}
+        run: |
+          pip install -q -U yt-dlp gspread google-auth
+          ffmpeg -version | head -1
 
       - name: Resolve device profile
         run: bash scripts/resolve-device.sh
@@ -106,7 +138,7 @@ jobs:
           unzip -o apk/bluesky-backup.zip -d apk/bluesky
           ls -l session
 
-      - name: Fresh emulator, install Bluesky, spoof, restore session, check login
+      - name: Fresh emulator, install Bluesky, spoof, restore session, post videos
         id: ensure
         if: steps.chk.outputs.exists == 'true'
         continue-on-error: true
