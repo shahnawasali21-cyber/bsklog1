@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside android-emulator-runner on a FRESH emulator:
-# install Bluesky -> spoof device -> put the saved session back -> check it is still logged in.
+# install Bluesky -> spoof device -> put the saved session back -> check it is still logged in
+# -> (optional) post the videos of the creator assigned to this account.
 set -uo pipefail
 source scripts/common.sh
 mkdir -p screenshots
@@ -32,15 +33,19 @@ zstd -dc "$ARCHIVE" > /tmp/session.tar
 adb push /tmp/session.tar /data/local/tmp/session.tar
 adb shell "rm -rf /data/data/$PKG/* && tar -xf /data/local/tmp/session.tar -C /data/data && rm -f /data/local/tmp/session.tar" \
   || { echo "ABORT: extracting session failed"; exit 1; }
-# the uid differs between emulators, so fix ownership + SELinux labels
 adb shell "chown -R $UID_NEW:$UID_NEW /data/data/$PKG && restorecon -R /data/data/$PKG"
 adb shell sync
 log "session restored into /data/data/$PKG"
 
-# opens the app; if the saved session is still valid it just reports 'logged in',
-# otherwise it logs in again with the password from the CSV
 python3 blueskyworkflow/bsky_ui.py login screenshots
 RC=$?
 echo "session check: $(cat screenshots/login_reason.txt 2>/dev/null)"
+
+# --- post videos (does NOT change the login result written for the CSV) ---
+if [ "$RC" -eq 0 ] && [ "${POST_VIDEOS:-true}" = "true" ]; then
+  log "posting videos for ${BSKY_USER:-?}"
+  PYTHONPATH=blueskyworkflow python3 blueskyworkflow/bsky_post.py screenshots 2>&1 | tee screenshots/post_log.txt || true
+fi
+
 adb shell am force-stop "$PKG"
 exit $RC
