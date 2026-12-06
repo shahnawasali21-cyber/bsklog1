@@ -41,6 +41,15 @@ python3 blueskyworkflow/bsky_ui.py login screenshots
 RC=$?
 echo "session check: $(cat screenshots/login_reason.txt 2>/dev/null)"
 
+# saved session was signed out (app shows 'Select account' / 'Sign in') -> log in again with the password
+if [ "$RC" -ne 0 ]; then
+  log "bsky_ui.py login failed ($(cat screenshots/login_status.txt 2>/dev/null)) - trying password re-login"
+  mkdir -p screenshots/first_attempt && cp -f screenshots/login_*.txt screenshots/*.png screenshots/first_attempt/ 2>/dev/null || true
+  if PYTHONPATH=blueskyworkflow python3 blueskyworkflow/bsky_relogin.py screenshots 2>&1 | tee screenshots/relogin_log.txt; [ "${PIPESTATUS[0]}" -eq 0 ]; then
+    RC=0
+  fi
+fi
+
 # --- post videos (does NOT change the login result written for the CSV) ---
 if [ "$RC" -eq 0 ] && [ "${POST_VIDEOS:-true}" = "true" ]; then
   log "posting videos for ${BSKY_USER:-?}"
