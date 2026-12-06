@@ -231,7 +231,7 @@ def main():
 
     creator, vids = sheets.creator_for(USER)
     if not creator:
-        log(f"{USER}: no creator assigned in the sheet - nothing to post"); return 0
+        log(f"{USER}: no creator with unposted videos available - nothing to post"); return 0
     if MAX_VIDEOS:
         vids = vids[:MAX_VIDEOS]
     log(f"{USER}: creator {creator}, {len(vids)} video(s) to post")
@@ -247,8 +247,6 @@ def main():
             log("FAILED:", e)
             sheets.set_video_status(v["video_id"], creator, "failed")
             summary["failed"] += 1
-    if not [x for x in sheets.creator_for(USER)[1]]:
-        sheets.mark_creator_done(creator, USER)
     json.dump(summary, open(f"{OUT}/post_summary.json", "w"))
     log("summary", summary)
     return 0
