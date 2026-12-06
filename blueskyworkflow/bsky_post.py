@@ -241,11 +241,11 @@ def main():
         log(f"[{i}/{len(vids)}] {v['video_id']} {v['watch_url']}")
         try:
             post_one(v, i)
-            sheets.set_video_status(v["video_id"], creator, "posted")
+            sheets.set_video_status(v["video_id"], creator, "posted", v.get("_row"))
             summary["posted"] += 1
         except Exception as e:
             log("FAILED:", e)
-            sheets.set_video_status(v["video_id"], creator, "failed")
+            sheets.set_video_status(v["video_id"], creator, "failed", v.get("_row"))
             summary["failed"] += 1
     json.dump(summary, open(f"{OUT}/post_summary.json", "w"))
     log("summary", summary)
