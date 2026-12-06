@@ -56,5 +56,25 @@ if [ "$RC" -eq 0 ] && [ "${POST_VIDEOS:-true}" = "true" ]; then
   PYTHONPATH=blueskyworkflow python3 blueskyworkflow/bsky_post.py screenshots 2>&1 | tee screenshots/post_log.txt || true
 fi
 
+# --- save the session back to Mega, so the NEXT run restores tokens that are still valid ---
+# (Bluesky rotates login tokens: the copy in the old backup can stop working once the app has refreshed them)
+if [ "$RC" -eq 0 ] && [ "${SAVE_SESSION:-true}" = "true" ] && [ -n "${BACKUP_NAME:-}" ] && command -v rclone >/dev/null 2>&1; then
+  adb shell am force-stop "$PKG"; sleep 2
+  adb shell "rm -f /data/local/tmp/new-session.tar && tar -cf /data/local/tmp/new-session.tar -C /data/data --exclude=$PKG/cache --exclude=$PKG/code_cache $PKG"
+  adb pull /data/local/tmp/new-session.tar /tmp/new-session.tar >/dev/null 2>&1
+  adb shell rm -f /data/local/tmp/new-session.tar
+  zstd -q -T0 -f /tmp/new-session.tar -o session/new-session.tar.zst 2>/dev/null
+  if [ "$(stat -c %s session/new-session.tar.zst 2>/dev/null || echo 0)" -gt 50000 ]; then
+    rclone copyto session/bluesky-session.tar.zst "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${BACKUP_NAME}.prev" --retries 3 || true
+    if rclone copyto session/new-session.tar.zst "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${BACKUP_NAME}" --retries 5; then
+      log "session saved back to Mega as '${BACKUP_NAME}' (old one kept as .prev)"
+    else
+      log "WARNING: could not save the session back to Mega"
+    fi
+  else
+    log "WARNING: new session archive missing/too small - Mega backup left unchanged"
+  fi
+fi
+
 adb shell am force-stop "$PKG"
 exit $RC
