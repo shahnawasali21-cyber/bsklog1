@@ -103,7 +103,7 @@ jobs:
       - name: Install posting tools (yt-dlp, gspread, ffmpeg)
         if: ${{ env.POST_VIDEOS == 'true' }}
         run: |
-          pip install -q -U yt-dlp gspread google-auth
+          pip install -q -U yt-dlp gspread google-auth requests
           ffmpeg -version | head -1
 
       - name: Resolve device profile
