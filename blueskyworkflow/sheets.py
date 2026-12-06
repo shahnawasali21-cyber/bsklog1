@@ -12,8 +12,11 @@ Env:  GSHEET_SA_JSON, SHEET_ID, RETRY_FAILED (true = also retry failed videos)
 CLI:
   sheets.py assign [--limit N] [--user USERNAME]
   sheets.py show USERNAME
+
+Google allows ~60 read requests/minute per user, so this file keeps reads to a minimum
+(5 per load) and waits + retries automatically on 429 quota errors.
 """
-import argparse, json, os, time
+import argparse, json, os, random, time
 import gspread
 from google.oauth2.service_account import Credentials
 
@@ -21,26 +24,32 @@ SHEET_ID = os.environ.get("SHEET_ID", "1z0vvEOO8IVtwT38kM8Tkhvd81SaOMz6nU8HtvnHq
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 RETRY_FAILED = os.environ.get("RETRY_FAILED", "false").lower() == "true"
 A = "assigned"
+_CACHE = {}   # Videos worksheet + status column number, filled by load()
 
 
 def norm_user(u):
     return (u or "").strip().lstrip("@").lower()
 
 
+def retry(fn, *a, **kw):
+    """Run a Sheets call; on quota (429) / server errors wait and try again (up to ~5 min)."""
+    delay = 15
+    for i in range(8):
+        try:
+            return fn(*a, **kw)
+        except gspread.exceptions.APIError as e:
+            code = getattr(getattr(e, "response", None), "status_code", 0)
+            if code not in (429, 500, 502, 503, 504) or i == 7:
+                raise
+            print(f"[sheets] HTTP {code}, waiting {delay}s then retrying", flush=True)
+            time.sleep(delay + random.random() * 5)
+            delay = min(delay + 15, 60)
+
+
 def open_book():
     info = json.loads(os.environ["GSHEET_SA_JSON"])
     gc = gspread.authorize(Credentials.from_service_account_info(info, scopes=SCOPES))
-    return gc.open_by_key(SHEET_ID)
-
-
-def retry(fn, *a, **kw):
-    for i in range(6):
-        try:
-            return fn(*a, **kw)
-        except gspread.exceptions.APIError:
-            if i == 5:
-                raise
-            time.sleep(5 * (i + 1))
+    return retry(gc.open_by_key, SHEET_ID)
 
 
 def table(ws):
@@ -65,6 +74,20 @@ def cell(row, hdr, name):
     return row[i].strip() if 0 <= i < len(row) else ""
 
 
+def load():
+    """Read Credentials, Creators, Videos once (5 read requests total)."""
+    book = open_book()
+    wss = {w.title: w for w in retry(book.worksheets)}
+    d = {}
+    for name in ("Credentials", "Creators", "Videos"):
+        ws = wss[name]
+        hdr, rows = table(ws)
+        d[name] = (ws, hdr, rows)
+    vws, vhdr, _ = d["Videos"]
+    _CACHE["vws"], _CACHE["scol"] = vws, col(vws, vhdr, "status")
+    return d
+
+
 def is_pending(status):
     s = status.strip().lower()
     return s == "" or (RETRY_FAILED and s == "failed")
@@ -72,22 +95,22 @@ def is_pending(status):
 
 def pending_for(vrows, vhdr, creator_path):
     out = []
-    for r in vrows:
+    for i, r in enumerate(vrows):
         if cell(r, vhdr, "creator_path") == creator_path and cell(r, vhdr, "watch_url") \
                 and is_pending(cell(r, vhdr, "status")):
-            out.append({k: cell(r, vhdr, k) for k in
-                        ("creator_path", "video_id", "title", "description", "hashtags", "watch_url")})
+            v = {k: cell(r, vhdr, k) for k in
+                 ("creator_path", "video_id", "title", "description", "hashtags", "watch_url")}
+            v["_row"] = i + 2          # sheet row number, so the status write needs no re-read
+            out.append(v)
     return out
 
 
-def cmd_assign(limit=0, only_user=None):
-    book = open_book()
-    cws, vws, kws = book.worksheet("Creators"), book.worksheet("Videos"), book.worksheet("Credentials")
-    chdr, crows = table(cws)
-    vhdr, vrows = table(vws)
-    khdr, krows = table(kws)
+def cmd_assign(limit=0, only_user=None, data=None):
+    d = data or load()
+    cws, chdr, crows = d["Creators"]
+    kws, khdr, krows = d["Credentials"]
+    _, vhdr, vrows = d["Videos"]
     c_as, k_as = col(cws, chdr, A), col(kws, khdr, A)
-    col(vws, vhdr, "status")
 
     if only_user:
         users = [norm_user(only_user)]
@@ -97,12 +120,11 @@ def cmd_assign(limit=0, only_user=None):
         if limit:
             users = users[:limit]
 
-    # creator_path -> owner (from the Creators tab) and username -> creator_path (Credentials tab)
-    owner = {}
+    owner = {}   # creator_path -> username
     for r in crows:
         if cell(r, chdr, A):
             owner[cell(r, chdr, "creator_path")] = norm_user(cell(r, chdr, A))
-    acct = {}
+    acct = {}    # username -> creator_path
     for r in krows:
         if cell(r, khdr, A):
             acct[norm_user(cell(r, khdr, "username"))] = cell(r, khdr, A)
@@ -124,7 +146,6 @@ def cmd_assign(limit=0, only_user=None):
             print(f"{u}: assigned {new}")
             owner[new] = u
             acct[u] = new
-        # write both sides (idempotent)
         for i, r in enumerate(crows):
             if cell(r, chdr, "creator_path") == new and cell(r, chdr, A) != u:
                 cupd.append({"range": gspread.utils.rowcol_to_a1(i + 2, c_as), "values": [[u]]})
@@ -140,27 +161,30 @@ def cmd_assign(limit=0, only_user=None):
 def creator_for(username):
     """-> (creator_path, pending videos). Assigns a creator on the fly if the account has none."""
     u = norm_user(username)
+    path = ""
     for attempt in range(2):
-        book = open_book()
-        khdr, krows = table(book.worksheet("Credentials"))
-        vhdr, vrows = table(book.worksheet("Videos"))
+        d = load()
+        _, khdr, krows = d["Credentials"]
+        _, vhdr, vrows = d["Videos"]
         path = next((cell(r, khdr, A) for r in krows if norm_user(cell(r, khdr, "username")) == u), "")
         pend = pending_for(vrows, vhdr, path) if path else []
         if path and pend:
             return path, pend
         if attempt == 0:
-            cmd_assign(only_user=u)      # none assigned yet, or current creator has nothing left
+            cmd_assign(only_user=u, data=d)   # none assigned yet, or current creator has nothing left
     return (path or None), []
 
 
-def set_video_status(video_id, creator_path, status):
-    book = open_book()
-    vws = book.worksheet("Videos")
-    vhdr, vrows = table(vws)
-    scol = col(vws, vhdr, "status")
+def set_video_status(video_id, creator_path, status, row=None):
+    """One write when the row number is known (it is, for videos from creator_for)."""
+    if row and _CACHE.get("vws"):
+        retry(_CACHE["vws"].update_cell, row, _CACHE["scol"], status)
+        return True
+    d = load()
+    vws, vhdr, vrows = d["Videos"]
     for i, r in enumerate(vrows):
         if cell(r, vhdr, "video_id") == video_id and cell(r, vhdr, "creator_path") == creator_path:
-            retry(vws.update_cell, i + 2, scol, status)
+            retry(vws.update_cell, i + 2, _CACHE["scol"], status)
             return True
     return False
 
