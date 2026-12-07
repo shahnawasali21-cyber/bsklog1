@@ -8,8 +8,10 @@ blueskyworkflow/bskyacc.csv. This file only moves data between the sheet and tha
   sheetsync.py push   bskyacc.csv      ->  Credentials tab status + device columns, matched by USERNAME
                                            (run after `csvtool.py apply`; nothing is committed to git)
 
-Only the columns password, username, status, device are written to the CSV. push only ever changes
-status and device (never password / assigned), and never writes an empty value.
+The CSV gets password, username, status, device, plus the profile columns display_name, bio,
+avatar, bio_link when they exist in the sheet (header spelling is flexible: "Bio Link" = bio_link).
+push only ever changes status and device (never password / profile columns), and never writes an
+empty value.
 
 Env: GSHEET_SA_JSON (the service-account JSON secret), SHEET_ID (optional)
 """
@@ -19,6 +21,7 @@ import sheets
 
 CSV = "blueskyworkflow/bskyacc.csv"
 COLS = ["password", "username", "status", "device"]
+PROFILE_COLS = ["display_name", "bio", "avatar", "bio_link"]
 
 
 def raw(row, hdr, name):
@@ -26,14 +29,29 @@ def raw(row, hdr, name):
     return row[i] if i < len(row) else ""
 
 
-def build_rows(hdr, rows):
-    """sheet rows -> [[password, username, status, device]] (blank-username rows skipped)"""
+def canon(h):
+    return (h or "").strip().lower().replace(" ", "_").replace("-", "_")
+
+
+def profile_headers(hdr):
+    """[(canonical_name, actual_header_in_sheet)] for the profile columns that exist"""
+    found = {}
+    for h in hdr:
+        c = canon(h)
+        if c in PROFILE_COLS and c not in found:
+            found[c] = h
+    return [(c, found[c]) for c in PROFILE_COLS if c in found]
+
+
+def build_rows(hdr, rows, extras=()):
+    """sheet rows -> [[password, username, status, device, *extras]] (blank-username rows skipped)"""
     out = []
     for r in rows:
         user = raw(r, hdr, "username").strip()
         if not user:
             continue
-        out.append([raw(r, hdr, "password"), user, raw(r, hdr, "status").strip(), raw(r, hdr, "device").strip()])
+        base = [raw(r, hdr, "password"), user, raw(r, hdr, "status").strip(), raw(r, hdr, "device").strip()]
+        out.append(base + [raw(r, hdr, actual).strip() for _, actual in extras])
     return out
 
 
@@ -66,12 +84,14 @@ def pull():
     missing = [c for c in COLS if c not in hdr]
     if missing:
         sys.exit(f"Credentials tab is missing column(s): {', '.join(missing)} (found: {hdr})")
-    data = build_rows(hdr, rows)
+    extras = profile_headers(hdr)
+    data = build_rows(hdr, rows, extras)
     with open(CSV, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(COLS)
+        w.writerow(COLS + [c for c, _ in extras])
         w.writerows(data)
-    print(f"pulled {len(data)} account(s) from the Credentials tab -> {CSV}")
+    print(f"pulled {len(data)} account(s) from the Credentials tab -> {CSV} "
+          f"(profile columns: {[c for c, _ in extras] or 'none found'})")
 
 
 def push():
