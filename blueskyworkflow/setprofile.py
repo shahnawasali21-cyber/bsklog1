@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Set a Bluesky profile from the Google Sheet row: avatar, display name, bio, pronouns.
+"""Set a Bluesky profile from the Google Sheet row: avatar, display name, bio, bio link, pronouns.
 
 Runs on the runner AFTER the emulator login succeeded and BEFORE the session backup is packed.
-Uses the AT Protocol directly (no UI automation), so it is far more reliable than tapping
-through the app. Standard library only (Pillow is used if present, to shrink big avatars).
+Uses the AT Protocol directly (no UI automation). Standard library only
+(Pillow is used if present, to shrink big avatars). rclone must be configured (the workflow does this).
 
 Env:
   BSKY_USER            handle / email of the account (set by csvtool.py get)
   BSKY_PASS            password (falls back to BSKY_PASSWORD, then the sheet's password column)
   PRONOUNS             default "she/her"
   PROFILE_CSV          optional path to the pulled Credentials CSV (auto-detected otherwise)
-Sheet columns used (case-insensitive): display_name, bio, avatar_url
+  RCLONE_REMOTE        rclone remote name for Mega (default "mega")
+  MEGA_AVATAR_DIR      optional Mega folder to search for avatars (default: whole Mega drive)
+Sheet columns used (case-insensitive):
+  display_name  -> profile Name
+  bio           -> profile bio (description)
+  avatar        -> file name like pic123.png / pic123.jpg, searched on Mega (a full http URL also works)
+  bio_link      -> link appended to the bio (Bluesky has no separate link field)
 Empty cells are skipped, so nothing existing is blanked out.
 """
 import csv
@@ -18,7 +24,9 @@ import glob
 import io
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,6 +35,8 @@ LOG = "screenshots/profile_log.txt"
 STATUS = "screenshots/profile_status.txt"
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 MAX_BLOB = 950_000  # Bluesky avatar limit is 1,000,000 bytes
+REMOTE = os.environ.get("RCLONE_REMOTE", "mega")
+AVATAR_DIR = os.environ.get("MEGA_AVATAR_DIR", "").strip().strip("/")
 
 
 def log(msg):
@@ -67,6 +77,14 @@ def http(method, url, body=None, headers=None, raw=False):
         raise RuntimeError(f"{err.get('error', 'HTTP')} {e.code}: {err.get('message', '')}".strip())
 
 
+def pick(row, *names):
+    for n in names:
+        v = row.get(n, "")
+        if v:
+            return v
+    return ""
+
+
 def find_row(user):
     paths = [os.environ.get("PROFILE_CSV", "")] + sorted(glob.glob("blueskyworkflow/*.csv")) + sorted(glob.glob("*.csv"))
     u = (user or "").strip().lower()
@@ -79,6 +97,46 @@ def find_row(user):
                 if u and any(v.lower() == u for v in row.values()):
                     return row
     return None
+
+
+def rclone(*args, timeout=600):
+    return subprocess.run(["rclone", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def fetch_from_mega(name):
+    """Search Mega for a file called `name` (case-insensitive, any folder) and return its bytes."""
+    name = name.strip().strip("/")
+    base = os.path.basename(name).lower()
+    root = f"{REMOTE}:{AVATAR_DIR}" if AVATAR_DIR else f"{REMOTE}:"
+    remote_path = None
+
+    # a path given in the cell is tried first
+    if "/" in name:
+        r = rclone("lsf", f"{REMOTE}:{name}", "--files-only", timeout=120)
+        if r.returncode == 0 and r.stdout.strip():
+            remote_path = name
+
+    if not remote_path:
+        log(f"searching Mega for '{base}' under {root} ...")
+        r = rclone("lsf", root, "-R", "--files-only", "--fast-list", timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError("mega listing failed: " + (r.stderr.strip()[-200:] or "unknown"))
+        hits = [p for p in r.stdout.splitlines() if os.path.basename(p).lower() == base]
+        if not hits:
+            raise RuntimeError(f"'{base}' not found on Mega")
+        hits.sort(key=lambda p: (p.count("/"), p))  # shallowest first
+        remote_path = (AVATAR_DIR + "/" if AVATAR_DIR else "") + hits[0]
+        if len(hits) > 1:
+            log(f"{len(hits)} files named '{base}', using {remote_path}")
+    log(f"found on Mega: {remote_path}")
+
+    with tempfile.TemporaryDirectory() as td:
+        dest = os.path.join(td, os.path.basename(remote_path))
+        r = rclone("copyto", f"{REMOTE}:{remote_path}", dest, "--retries", "3", timeout=600)
+        if r.returncode != 0 or not os.path.isfile(dest):
+            raise RuntimeError("mega download failed: " + (r.stderr.strip()[-200:] or "unknown"))
+        with open(dest, "rb") as f:
+            return f.read()
 
 
 def shrink(img_bytes):
@@ -106,6 +164,21 @@ def shrink(img_bytes):
     raise RuntimeError("could not shrink avatar under 1 MB")
 
 
+def build_bio(bio, link):
+    """Bio (max 256 chars) with the link on its own last line; the bio text is trimmed, never the link."""
+    link = link.strip()
+    if not link:
+        return bio[:256]
+    if link.lower() in bio.lower():
+        return bio[:256]
+    room = 256 - len(link) - 1
+    if room <= 0:
+        return link[:256]
+    if not bio:
+        return link
+    return bio[:room].rstrip() + "\n" + link
+
+
 def main():
     user = os.environ.get("BSKY_USER", "").strip()
     if not user:
@@ -118,11 +191,13 @@ def main():
     if not password:
         finish("failed - no password available", 1)
 
-    display_name = row.get("display_name", "")
-    bio = row.get("bio", "")
-    avatar_url = row.get("avatar_url", "")
+    display_name = pick(row, "display_name", "displayname", "name")
+    bio = pick(row, "bio")
+    avatar = pick(row, "avatar", "avatar_url", "avatar_file")
+    bio_link = pick(row, "bio_link", "biolink", "link")
     pronouns = os.environ.get("PRONOUNS", "she/her")
-    log(f"row found. display_name={'yes' if display_name else 'no'} bio={'yes' if bio else 'no'} avatar_url={'yes' if avatar_url else 'no'}")
+    log(f"row found. display_name={'yes' if display_name else 'no'} bio={'yes' if bio else 'no'} "
+        f"avatar={'yes' if avatar else 'no'} bio_link={'yes' if bio_link else 'no'}")
 
     # 1) log in over the API (separate from the emulator session; does not log the app out)
     try:
@@ -148,10 +223,14 @@ def main():
     except RuntimeError as e:
         log(f"no existing profile record ({e}); creating one")
 
-    # 3) avatar
-    if avatar_url:
+    # 3) avatar: URL -> download directly, otherwise a file name -> search + download from Mega
+    failed_avatar = False
+    if avatar:
         try:
-            img = http("GET", avatar_url, raw=True)
+            if avatar.lower().startswith(("http://", "https://")):
+                img = http("GET", avatar, raw=True)
+            else:
+                img = fetch_from_mega(avatar)
             img, mime = shrink(img)
             up = http("POST", f"{pds}/xrpc/com.atproto.repo.uploadBlob", img,
                       headers=dict(auth, **{"Content-Type": mime}))
@@ -159,15 +238,13 @@ def main():
             log(f"avatar uploaded ({len(img)} bytes, {mime})")
         except Exception as e:
             log(f"avatar FAILED: {e}")
-            record["_avatar_failed"] = True
-
-    failed_avatar = record.pop("_avatar_failed", False)
+            failed_avatar = True
 
     # 4) text fields (limits: name 64, bio 256, pronouns 20 characters)
     if display_name:
         record["displayName"] = display_name[:64]
-    if bio:
-        record["description"] = bio[:256]
+    if bio or bio_link:
+        record["description"] = build_bio(bio, bio_link)
     if pronouns:
         record["pronouns"] = pronouns[:20]
 
