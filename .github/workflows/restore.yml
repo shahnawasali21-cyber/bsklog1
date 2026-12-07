@@ -30,7 +30,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare:
@@ -42,6 +42,10 @@ jobs:
       RETRY_FAILED: ${{ github.event.inputs.retry_failed || 'false' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Pull accounts from the Credentials tab
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull
       - name: List accounts marked logged in
         id: p
         env:
@@ -83,6 +87,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Pull accounts from the Credentials tab
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull
 
       - name: Load account row
         run: |
@@ -194,10 +203,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-  update-csv:
+  update-sheet:
     needs: [prepare, restore]
     if: always() && needs.prepare.outputs.rows != '[]'
     runs-on: ubuntu-latest
+    env:
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
     steps:
       - uses: actions/checkout@v4
       - name: Download row results
@@ -207,16 +218,9 @@ jobs:
           pattern: result-*
           path: results
           merge-multiple: true
-      - name: Update CSV and commit
+      - name: Write results to the Credentials tab (status + device)
         run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull
           python3 blueskyworkflow/csvtool.py apply results
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          git add blueskyworkflow/bskyacc.csv
-          if git diff --cached --quiet; then
-            echo "CSV unchanged"
-          else
-            git commit -m "Update Bluesky account status after restore"
-            git pull --rebase
-            git push
-          fi
+          python3 blueskyworkflow/sheetsync.py push
