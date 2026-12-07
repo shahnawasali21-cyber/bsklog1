@@ -159,8 +159,17 @@ jobs:
         run: |
           S="$(cat screenshots/login_status.txt 2>/dev/null || echo 'failed - emulator error')"
           echo "status=$S" >> "$GITHUB_OUTPUT"
+          echo "profile: $(cat screenshots/profile_status.txt 2>/dev/null || echo 'not run yet')"
           echo "login status: $S"
           echo "reason: $(cat screenshots/login_reason.txt 2>/dev/null || echo 'emulator step ended before login finished')"
+
+      - name: Set up profile (avatar, display name, bio, pronouns) from the sheet
+        id: profile
+        if: always() && steps.login.outputs.status == 'logged in'
+        continue-on-error: true
+        env:
+          PRONOUNS: she/her
+        run: python3 blueskyworkflow/setprofile.py
 
       - name: Stage session backup (only the logged-in app data, a few MB)
         id: pack
