@@ -85,18 +85,36 @@ def pick(row, *names):
     return ""
 
 
+def norm_key(k):
+    return (k or "").strip().lower().replace(" ", "_").replace("-", "_")
+
+
 def find_row(user):
-    paths = [os.environ.get("PROFILE_CSV", "")] + sorted(glob.glob("blueskyworkflow/*.csv")) + sorted(glob.glob("*.csv"))
+    """Merge ALL rows for this account from ALL csv files (non-empty values win, first file first),
+    so a CSV without the profile columns can't hide the one that has them."""
+    paths = [os.environ.get("PROFILE_CSV", "")] + sorted(glob.glob("blueskyworkflow/*.csv")) \
+        + sorted(glob.glob("*.csv")) + sorted(glob.glob("**/*.csv", recursive=True))
     u = (user or "").strip().lower()
+    merged, seen, found = {}, set(), False
     for p in paths:
-        if not p or not os.path.isfile(p):
+        if not p or not os.path.isfile(p) or os.path.abspath(p) in seen:
             continue
-        with open(p, newline="", encoding="utf-8-sig") as f:
-            for row in csv.DictReader(f):
-                row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
-                if u and any(v.lower() == u for v in row.values()):
-                    return row
-    return None
+        seen.add(os.path.abspath(p))
+        try:
+            with open(p, newline="", encoding="utf-8-sig") as f:
+                rd = csv.DictReader(f)
+                headers = [norm_key(h) for h in (rd.fieldnames or [])]
+                log(f"csv {p}: columns={headers}")
+                for row in rd:
+                    row = {norm_key(k): (v or "").strip() for k, v in row.items() if k is not None}
+                    if u and any(str(v).lower() == u for v in row.values()):
+                        found = True
+                        for k, v in row.items():
+                            if v and not merged.get(k):
+                                merged[k] = v
+        except Exception as e:
+            log(f"csv {p}: unreadable ({e})")
+    return merged if found else None
 
 
 def rclone(*args, timeout=600):
