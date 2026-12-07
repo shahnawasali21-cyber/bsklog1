@@ -170,28 +170,61 @@ jobs:
           SAFE_USER="$(printf '%s' "$BSKY_USER" | tr -c 'A-Za-z0-9._@-' '_')"
           BACKUP_NAME="${CHOICE} - ${SAFE_USER}.session.tar.zst"
           echo "BACKUP_NAME=$BACKUP_NAME" >> "$GITHUB_ENV"
+          echo "backup name: '$BACKUP_NAME'"
+          echo "== session/ folder on the runner =="
+          ls -la session/ 2>&1 || true
           [ -s session/bluesky-session.tar.zst ] || { echo "session archive was not created"; exit 1; }
-          ls -l session/bluesky-session.tar.zst
 
       - name: Upload session backup to Mega
         id: upload
         if: always() && steps.pack.outcome == 'success'
         continue-on-error: true
         run: |
-          timeout 900 rclone copyto session/bluesky-session.tar.zst "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${BACKUP_NAME}" --retries 5 -v --stats 10s --stats-one-line
-          echo "== Backups now on Mega =="
-          rclone lsl "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}"
+          echo "== Mega storage (full storage is the usual reason uploads fail) =="
+          rclone about "${RCLONE_REMOTE}:" 2>&1 || true
+          LOCAL_SIZE="$(stat -c %s session/bluesky-session.tar.zst)"
+          echo "local archive: $LOCAL_SIZE bytes -> ${MEGA_BACKUP_DIR}/${BACKUP_NAME}"
+          OK=0
+          for TRY in 1 2 3; do
+            echo "== upload attempt $TRY =="
+            timeout 600 rclone copyto session/bluesky-session.tar.zst "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${BACKUP_NAME}" \
+              --retries 3 --low-level-retries 10 -v > upload_log.txt 2>&1
+            tail -25 upload_log.txt
+            # verify: the file must really be on Mega with the same size
+            REMOTE_SIZE="$(rclone lsf --format sp "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}" 2>/dev/null | grep -F ";${BACKUP_NAME}" | head -1 | cut -d';' -f1)"
+            echo "size on Mega: ${REMOTE_SIZE:-<not found>}"
+            if [ "$REMOTE_SIZE" = "$LOCAL_SIZE" ]; then OK=1; break; fi
+            sleep $((TRY * 20))
+          done
+          if [ "$OK" -eq 1 ]; then
+            echo "== Backups now on Mega =="
+            rclone lsl "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}"
+          else
+            if grep -qiE "quota|storage|full|-17" upload_log.txt; then
+              echo "reason=failed - mega storage full" >> "$GITHUB_OUTPUT"
+            else
+              echo "reason=failed - backup upload" >> "$GITHUB_OUTPUT"
+            fi
+            exit 1
+          fi
 
       - name: Write result for this row
         if: always()
         env:
           LOGIN_STATUS: ${{ steps.login.outputs.status }}
+          PACK_OUTCOME: ${{ steps.pack.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          UPLOAD_REASON: ${{ steps.upload.outputs.reason }}
         run: |
           FINAL="${LOGIN_STATUS:-failed - emulator error}"
-          if [ "$LOGIN_STATUS" = "logged in" ] && [ "$UPLOAD_OUTCOME" != "success" ]; then
-            FINAL="failed - backup upload"
+          if [ "$LOGIN_STATUS" = "logged in" ]; then
+            if [ "$PACK_OUTCOME" != "success" ]; then
+              FINAL="failed - backup pack"
+            elif [ "$UPLOAD_OUTCOME" != "success" ]; then
+              FINAL="${UPLOAD_REASON:-failed - backup upload}"
+            fi
           fi
+          echo "final status for row: $FINAL"
           python3 blueskyworkflow/csvtool.py result "$IDX" "$FINAL" "${CHOICE:-}" results
 
       - name: Upload screenshots
@@ -199,7 +232,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: shots-${{ matrix.idx }}
-          path: screenshots/
+          path: |
+            screenshots/
+            upload_log.txt
           if-no-files-found: warn
           retention-days: 7
 
