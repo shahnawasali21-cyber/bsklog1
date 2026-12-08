@@ -1,915 +1,402 @@
-import asyncio
-import os
-import re
-import shutil
-import subprocess
-import time
-import pandas as pd
+#!/usr/bin/env python3
+"""Post the assigned creator's videos from the Google Sheet on the restored Bluesky account.
+
+Per video:  download (RedGifs API, fallback yt-dlp) -> push to emulator -> Bluesky composer ->
+            Post -> delete the temporary files -> write posted/failed to the sheet.
+
+Usage:  bsky_post.py <out_dir>
+Env:    BSKY_USER, GSHEET_SA_JSON, MAX_VIDEOS (0 = all), RETRY_FAILED
+Every important screen is saved to <out_dir> as step_*.png + step_*.xml for debugging.
+"""
+import os, re, subprocess, sys, time, glob, json
+import xml.etree.ElementTree as ET
 import requests
-from urllib.parse import urljoin, urlparse
-from playwright.async_api import async_playwright, TimeoutError as PWTimeout
+import sheets
 
-# ================= SETTINGS =================
-# Everything can be overridden with environment variables (used by the GitHub workflow).
-BASE = os.getenv("BASE_URL", "https://www.redgifs.com/explore")
-LIST_URL = BASE + os.getenv("LIST_PATH", "/creators")
-
-SCRAPER = os.getenv("SCRAPER", "api")                 # "api" (RedGifs API, default) | "browser" (Playwright)
-CREATOR_ORDER = os.getenv("CREATOR_ORDER", "best")    # api discover order: best | latest | ...
-MODE = os.getenv("MODE", "discover")                  # "discover" | "seed" | "html"
-SEED = [s for s in os.getenv("SEED", "kyliedesire1,petrabanx").split(",") if s.strip()]
-LIST_HTML = os.getenv("LIST_HTML", "creators.html")
-
-TARGET_CREATORS = int(os.getenv("TARGET_CREATORS") or 5)   # total creators in the workbook
-MAX_VIDEOS = int(os.getenv("MAX_VIDEOS") or 30)            # videos per creator: 1, 30, ... ; 0 = ALL videos
-ALL_VIDEOS = MAX_VIDEOS <= 0
-MAX_STALE = 6 if ALL_VIDEOS else 3   # stop after this many scrolls in a row with nothing new
-MAX_SCROLLS = 3000 if ALL_VIDEOS else 300
-SCROLL_WAIT_MS = 6000      # how long to wait for new tiles after each scroll
-ATTEMPTS = 3               # reload-and-retry per creator if below target
-FETCH_WATCH_PAGE = os.getenv("FETCH_WATCH_PAGE", "0") == "1"   # open each /watch/ page (slow)
-BLOCK_HEAVY = True
-BLOCK_IMAGES = os.getenv("BLOCK_IMAGES", "0") == "1"   # keep 0: lazy-loaded thumbs need images to load
-RESET_STATUS = os.getenv("RESET_STATUS", "0") == "1"     # revisit creators already marked done
-VERIFY_FULL_THUMB = os.getenv("VERIFY_FULL_THUMB", "1") == "1"
-DOWNLOAD_VIDEOS = os.getenv("DOWNLOAD_VIDEOS", "1") == "1"    # save the video files
-DOWNLOAD_THUMBS = os.getenv("DOWNLOAD_THUMBS", "1") == "1"    # save the full-size thumbnail images
-DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")        # downloads/<creator>/<id>.mp4
-DOWNLOAD_DELAY = float(os.getenv("DOWNLOAD_DELAY") or 1.0)   # seconds between videos
-ENRICH_META = os.getenv("ENRICH_META", "1") == "1"           # fill description + hashtags from the API
-MEGA_REMOTE = os.getenv("MEGA_REMOTE", "")                   # e.g. "mega:redgif" -> upload via rclone
+PKG = "xyz.blueskyweb.app"
+OUT = sys.argv[1] if len(sys.argv) > 1 else "screenshots"
+USER = os.environ.get("BSKY_USER", "")
+MAX_VIDEOS = int(os.environ.get("MAX_VIDEOS", "0") or 0)
+LIMIT = 300                       # Bluesky post text limit
+MAX_BYTES = 95 * 1024 * 1024      # Bluesky video limit is 100 MB
 RG_API = "https://api.redgifs.com/v2"
-XLSX = "foodies_data.xlsx"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-
-CREATOR_COLS = ["creator_path", "username", "display_name", "verified", "bio",
-                "avatar_url", "post_count", "followers", "views", "links", "status"]
-VIDEO_COLS = ["creator_path", "video_id", "title", "description", "hashtags",
-              "watch_url", "thumbnail_full_url", "uploaded_at", "video_file", "thumbnail_file", "meta_checked"]
-
-SEL = {
-    "display_name": ".creatorInfo .userName",
-    "avatar": ".creatorInfo .profileImage",
-    "stats": ".creatorInfo .profileStats span",
-    "bio": ".creatorInfo .profileBio",
-    "bio_more": ".creatorInfo .profileBioToggle",
-    "social": ".creatorInfo .socialItem a",
-    "tile": ".tileItem",
-}
-
-TILE_JS = """els => els.map(e => {
-    const ok = u => u && !u.startsWith('data:') && !u.includes('/static/') && !/placeholder|blank|spacer|pixel/i.test(u);
-    const parts = s => (s || '').split(',').map(x => x.trim().split(/\\s+/)[0]).filter(Boolean);
-    const img = e.querySelector('img.thumbnail') || e.querySelector('img');
-    const srcset = img?.getAttribute('srcset') || img?.getAttribute('data-srcset')
-                   || e.querySelector('picture source')?.getAttribute('srcset') || '';
-    const sp = parts(srcset);
-    let thumb = [img?.getAttribute('src'), img?.getAttribute('data-src'),
-                 img?.currentSrc, sp[0]].find(ok) || '';
-    if (!thumb) {                                   // background-image fallback
-        const bg = e.querySelector('[style*="background-image"]')?.style.backgroundImage || '';
-        const m = bg.match(/url\\(["']?(.*?)["']?\\)/);
-        if (m && ok(m[1])) thumb = m[1];
-    }
-    const best = sp.length ? sp[sp.length - 1] : '';
-    return {
-        id: e.getAttribute('data-feed-item-id'),
-        href: e.querySelector('a.clickArea')?.getAttribute('href'),
-        thumb: thumb,
-        thumb_best: ok(best) ? best : '',
-        label: e.querySelector('a.clickArea')?.getAttribute('aria-label')
-    };
-})"""
-
-# ================= WORKBOOK (resume) =================
-if os.path.exists(XLSX):
-    creators = pd.read_excel(XLSX, "Creators", dtype=str).fillna("")
-    videos = pd.read_excel(XLSX, "Videos", dtype=str).fillna("")
-else:
-    creators = pd.DataFrame(columns=CREATOR_COLS)
-    videos = pd.DataFrame(columns=VIDEO_COLS)
-
-# migrate older workbooks that lack the new column / have a different order
-for col in VIDEO_COLS:
-    if col not in videos.columns:
-        videos[col] = ""
-videos = videos[VIDEO_COLS]
-for col in CREATOR_COLS:
-    if col not in creators.columns:
-        creators[col] = ""
-creators = creators[CREATOR_COLS]
-# pandas 3 uses read-only string arrays; plain object columns allow in-place edits
-creators = creators.astype(object)
-videos = videos.astype(object)
+os.makedirs(OUT, exist_ok=True)
+os.makedirs("videos", exist_ok=True)
 
 
-def save():
-    with pd.ExcelWriter(XLSX, engine="openpyxl") as xw:
-        creators.to_excel(xw, sheet_name="Creators", index=False)
-        videos.to_excel(xw, sheet_name="Videos", index=False)
+def log(*a):
+    print("[post]", *a, flush=True)
 
 
-def unfreeze():
-    """pandas 3 turns columns into read-only 'str' arrays after row-appends via .loc[len]=;
-    cast back to plain object columns so .at[...] edits keep working."""
-    global creators, videos
-    creators = creators.astype(object).copy()
-    videos = videos.astype(object).copy()
+# ---------------------------------------------------------------- adb / ui helpers
+def adb(*args, timeout=60):
+    return subprocess.run(["adb", *args], capture_output=True, text=True, timeout=timeout).stdout
 
 
-# ================= HELPERS =================
-def tags_from(text):
-    return " ".join(sorted(set(t.lower() for t in re.findall(r"#\w+", text or ""))))
+def shot(name):
+    with open(f"{OUT}/{name}.png", "wb") as f:
+        f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True, timeout=30).stdout)
 
 
-def stat_num(text):
-    m = re.search(r"([\d,.]+)\s*([KkMm]?)", text or "")
-    if not m:
-        return ""
-    try:
-        n = float(m.group(1).replace(",", ""))
-    except ValueError:
-        return ""
-    n *= {"k": 1_000, "m": 1_000_000}.get(m.group(2).lower(), 1)
-    return str(int(n))
+def dump(save_as=None):
+    for _ in range(3):
+        adb("shell", "uiautomator", "dump", "/sdcard/ui.xml", timeout=40)
+        x = adb("exec-out", "cat", "/sdcard/ui.xml", timeout=20)
+        if "<hierarchy" in x:
+            if save_as:
+                open(f"{OUT}/{save_as}.xml", "w", encoding="utf-8").write(x)
+            try:
+                return ET.fromstring(x[x.index("<hierarchy"):])
+            except ET.ParseError:
+                pass
+        time.sleep(1)
+    return None
 
 
-def add_creator_paths(paths):
-    global creators
-    known = set(creators["creator_path"])
-    added = 0
-    for h in paths:
-        if MODE != "seed" and len(creators) >= TARGET_CREATORS:
-            break
-        if not h or not h.startswith("/users/") or h in known:
-            continue
-        known.add(h)
-        creators.loc[len(creators)] = [h, h.rsplit("/", 1)[-1], "", "", "", "", "", "", "", "", "pending"]
-        added += 1
-    unfreeze()
-    save()
-    print(f"added {added} new creators; total {len(creators)} (target {TARGET_CREATORS})")
+def snap(name):
+    """screenshot + UI dump, for debugging selectors"""
+    shot(name)
+    return dump(name)
 
 
-def absu(u):
-    if not u or "/static/" in u or u.startswith("data:"):
-        return ""
-    return urljoin(BASE, u)
+def find(root, pat, fields=("text", "content-desc", "resource-id")):
+    """all nodes where any of `fields` matches regex `pat` (case-insensitive)"""
+    if root is None:
+        return []
+    rx = re.compile(pat, re.I)
+    return [n for n in root.iter("node") if any(rx.search(n.get(f) or "") for f in fields)]
 
 
-MOBILE_RE = re.compile(r"-(mobile|small|thumb)\.\w+(\?.*)?$", re.I)
+def center(n):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
+    return (x1 + x2) // 2, (y1 + y2) // 2
 
 
-def is_bad_url(u):
-    """empty, site URL, placeholder, or still the small '-mobile' size"""
-    return ((not u) or u in (BASE, LIST_URL) or "/static/" in u
-            or u.startswith("data:") or bool(MOBILE_RE.search(u)))
+def tap(n):
+    x, y = center(n)
+    adb("shell", "input", "tap", str(x), str(y))
 
 
-def post_total(profile_or_row):
-    v = str(profile_or_row.get("post_count", "") if hasattr(profile_or_row, "get") else "")
-    return int(v) if v.isdigit() else None
+def wait_for(pat, timeout=30, **kw):
+    end = time.time() + timeout
+    while time.time() < end:
+        root = dump()
+        hits = find(root, pat, **kw)
+        if hits:
+            return hits
+        allow_permissions(root)
+        time.sleep(1.5)
+    return []
 
 
-def target_for(pc):
-    """How many videos we want for a creator with `pc` posts (None = unknown)."""
-    if ALL_VIDEOS:
-        return pc                       # None -> unknown, scroll until nothing new
-    return min(MAX_VIDEOS, pc) if pc is not None else MAX_VIDEOS
-
-
-def poster_url(thumb):
-    """RedGifs' biggest still image is the '-poster.jpg' next to the '-mobile.jpg' thumb."""
-    base = re.sub(r"\?.*$", "", thumb)
-    root = re.sub(r"-(mobile|small|thumb)\.\w+$", "", base)
-    return f"{root}-poster.jpg"
-
-
-_thumb_cache = {}
-
-
-async def full_thumb(ctx_request, t):
-    """Return the full-size (poster) image URL for a tile, never the mobile one."""
-    thumb = absu(t.get("thumb"))
-    best = absu(t.get("thumb_best"))
-    if best and not MOBILE_RE.search(best):
-        return best                      # page already offers a bigger one
-    if not thumb:
-        return ""
-    if not MOBILE_RE.search(thumb):
-        return thumb                     # already full size
-    if thumb in _thumb_cache:
-        return _thumb_cache[thumb]
-    poster = poster_url(thumb)
-    result = poster                      # pattern is known; used even if the HEAD check is blocked
-    if VERIFY_FULL_THUMB:
-        try:
-            r = await ctx_request.head(poster, timeout=8000)
-            if r.status == 404:          # poster really missing -> keep the original image
-                result = thumb
-        except Exception:
-            pass
-    _thumb_cache[thumb] = result
-    return result
-
-
-async def block_heavy(route):
-    rt = route.request.resource_type
-    if rt in ("media", "font") or (BLOCK_IMAGES and rt == "image"):
-        await route.abort()
-    else:
-        await route.continue_()
-
-
-async def new_page(p):
-    b = await p.chromium.launch(headless=True, args=["--no-sandbox"])
-    ctx = await b.new_context(user_agent=UA, viewport={"width": 1366, "height": 900}, locale="en-US")
-    page = await ctx.new_page()
-    if BLOCK_HEAVY:
-        await page.route("**/*", block_heavy)
-    return b, page
-
-
-async def debug_dump(page, tag):
-    tag = re.sub(r"\W+", "_", tag)[:40]
-    try:
-        await page.screenshot(path=f"debug_{tag}.png", full_page=True)
-        with open(f"debug_{tag}.html", "w", encoding="utf-8") as f:
-            f.write(await page.content())
-        print(f"  saved debug_{tag}.png / .html  (title: {await page.title()!r})")
-    except Exception as e:
-        print("  could not save debug:", e)
-
-
-async def safe_goto(page, url, selector, tries=3):
-    for attempt in range(1, tries + 1):
-        try:
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            status = resp.status if resp else None
-            if status in (403, 429, 503):
-                print(f"  blocked by site (HTTP {status}) at {url}")
-                await debug_dump(page, url.rsplit("/", 1)[-1] or "page")
-                return False
-            await page.wait_for_selector(selector, timeout=45000)
-            return True
-        except PWTimeout:
-            print(f"  attempt {attempt}/{tries} timed out: {url}")
-            await page.wait_for_timeout(3000 * attempt)
-        except Exception as e:
-            print(f"  attempt {attempt}/{tries} error: {type(e).__name__}: {str(e)[:120]}")
-            await page.wait_for_timeout(3000 * attempt)
-    await debug_dump(page, url.rsplit("/", 1)[-1] or "page")
+def allow_permissions(root):
+    for n in find(root, r"permission_allow_(foreground_button|all_button)|^Allow$|^While using the app$"):
+        tap(n)
+        time.sleep(1)
+        return True
     return False
 
 
-async def collect_items(page, selector, js, key, enough, label=""):
-    """Scroll and collect items into a dict WHILE scrolling.
-    Keeps going while new items appear; stops after MAX_STALE scrolls in a row
-    with nothing new, or as soon as `enough` unique items are collected."""
-    found = {}
-
-    async def grab():
-        for it in await page.eval_on_selector_all(selector, js):
-            k = it.get(key)
-            if not k:
-                continue
-            old = found.get(k)
-            if old is None:
-                found[k] = it
-            else:                       # fill fields that were empty the first time (lazy-load)
-                for f, v in it.items():
-                    if v and not old.get(f):
-                        old[f] = v
-
-    await grab()
-    stale = 0
-    for _ in range(MAX_SCROLLS):                           # hard safety cap
-        if len(found) >= enough or stale >= MAX_STALE:
-            break
-        before = len(found)
-        for _ in range(4):
-            await page.mouse.wheel(0, 900)
-            await page.wait_for_timeout(250)
-            await grab()
-        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        for _ in range(SCROLL_WAIT_MS // 500):             # wait for lazy-load
-            await page.wait_for_timeout(500)
-            await grab()
-            if len(found) > before:
-                break
-        stale = 0 if len(found) > before else stale + 1
-        print(f"  {label} scroll -> {len(found)} found (stale {stale}/{MAX_STALE})")
-    return list(found.values())
+def list_buttons(root):
+    """log every labelled button so a wrong selector can be fixed from the log alone"""
+    seen = []
+    for n in (root.iter("node") if root is not None else []):
+        d, t, i = n.get("content-desc"), n.get("text"), n.get("resource-id")
+        if (d or t or i) and n.get("clickable") == "true":
+            seen.append(f"desc={d!r} text={t!r} id={i!r}")
+    log("clickable elements on screen:\n    " + "\n    ".join(seen[:40]))
 
 
-# ================= STEP 1: creator paths =================
-async def paths_from_live():
-    async with async_playwright() as p:
-        b, page = await new_page(p)
-        paths = []
-        if await safe_goto(page, LIST_URL, ".gifList .tileItem a.clickArea"):
-            items = await collect_items(
-                page, ".gifList .tileItem",
-                "els => els.map(e => ({href: e.querySelector('a.clickArea')?.getAttribute('href')}))",
-                key="href", enough=TARGET_CREATORS + 10, label="creators")
-            paths = [i["href"] for i in items if i["href"].startswith("/users/")]
-        await b.close()
-    return paths
+# ---------------------------------------------------------------- caption
+def ascii_clean(s):
+    s = (s or "").replace("\r", "").replace("@", "")
+    return re.sub(r"[ \t]+", " ", s.encode("ascii", "ignore").decode()).strip()
 
 
-def paths_from_html(file):
-    from bs4 import BeautifulSoup
-    if not os.path.exists(file):
-        print(f"  {file} not found")
-        return []
-    with open(file, encoding="utf-8") as f:
-        soup = BeautifulSoup(f.read(), "lxml")
+def norm_tags(raw):
     out = []
-    for a in soup.select(".gifList .tileItem a.clickArea"):
-        h = a.get("href")
-        if h and h.startswith("/users/") and h not in out:
-            out.append(h)
+    for t in re.split(r"[,\s]+", ascii_clean(raw)):
+        t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"))
+        if len(t) > 1 and t.lower() not in [x.lower() for x in out]:
+            out.append(t)
     return out
 
 
-def paths_from_seed():
-    return [f"/users/{u.strip().strip('/')}" for u in SEED if u.strip()]
+def build_caption(title, desc, tags_raw):
+    t, d = ascii_clean(title).replace("\n", " "), ascii_clean(desc).replace("\n", " ")
+    tags = norm_tags(tags_raw)
+    join = lambda t, d, g: "\n\n".join(x for x in (t, d, " ".join(g)) if x)
+    c = join(t, d, tags)
+    if len(c) <= LIMIT:
+        return c
+    room = LIMIT - len(join(t, "", tags)) - 2
+    c = join(t, d[:room - 3].rstrip() + "...", tags) if room > 20 else join(t, "", tags)
+    while len(c) > LIMIT and tags:
+        tags.pop()
+        c = join(t, "", tags)
+    return c[:LIMIT]
 
 
-async def get_creator_paths():
-    need = TARGET_CREATORS - len(creators)
-    if MODE != "seed" and need <= 0:
-        print("creator target already met")
-        return
-    if MODE == "discover":
-        paths = await paths_from_live()
-        if len(paths) < need:
-            print("live discovery found too few -> adding saved HTML, then SEED")
-            paths += paths_from_html(LIST_HTML) + paths_from_seed()
-    elif MODE == "html":
-        paths = paths_from_html(LIST_HTML)
-    else:
-        paths = paths_from_seed()
-    add_creator_paths(paths)
+def type_text(text):
+    special = set("\\'\"`$&|;<>()*?~!#{}[]^%")
+    for li, line in enumerate(text.split("\n")):
+        if li:
+            adb("shell", "input", "keyevent", "66")
+        for i in range(0, len(line), 30):
+            chunk = "".join("\\" + ch if ch in special else ch for ch in line[i:i + 30]).replace(" ", "%s")
+            adb("shell", "input", "text", chunk)
 
 
-# ================= STEP 2: creator profile + video tiles =================
-async def read_profile(page):
-    try:
-        btn = await page.query_selector(SEL["bio_more"])
-        if btn:
-            await btn.click(timeout=2000)
-    except Exception:
-        pass
-    profile = await page.evaluate("""(S) => {
-        const q = s => document.querySelector(s);
-        const stats = {};
-        document.querySelectorAll(S.stats).forEach(sp => {
-            const num = sp.querySelector('strong')?.textContent.trim() || '';
-            stats[sp.textContent.replace(num, '').trim().toLowerCase()] = num;
-        });
-        const name = q(S.display_name);
-        return {
-            display_name: name ? [...name.childNodes].filter(n => n.nodeType === 3)
-                                 .map(n => n.textContent).join('').trim() : '',
-            verified: q('.creatorInfo .VerifiedIcon') ? 'yes' : 'no',
-            avatar_url: q(S.avatar)?.getAttribute('src') || '',
-            bio: q(S.bio)?.textContent.trim() || '',
-            post_count: stats['posts'] || '',
-            followers: stats['followers'] || '',
-            views: stats['views'] || '',
-            links: [...document.querySelectorAll(S.social)]
-                .map(a => a.querySelector('.link')?.textContent.trim())
-                .filter(Boolean).join(' | ')
-        };
-    }""", SEL)
-    for k in ("post_count", "followers", "views"):
-        profile[k] = stat_num(profile[k])
-    return profile
+# ---------------------------------------------------------------- download (temporary file)
+def _rg_session():
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA, "Referer": "https://www.redgifs.com/", "Origin": "https://www.redgifs.com"})
+    return s
 
 
-async def hydrate_thumbs(page, tiles):
-    """Scroll each tile that still has no real thumbnail into view and re-read it."""
-    missing = [t for t in tiles if not t.get("thumb") and t.get("id")]
-    if missing:
-        print(f"  hydrating {len(missing)} tiles without thumbnails")
-    for t in missing:
-        sel = f'[data-feed-item-id="{t["id"]}"]'
-        try:
-            loc = page.locator(sel).first
-            await loc.scroll_into_view_if_needed(timeout=3000)
-        except Exception:
-            continue                      # tile no longer in the DOM (virtualised list)
-        for _ in range(10):               # up to ~3s for the lazy image to swap in
-            await page.wait_for_timeout(300)
-            try:
-                res = await page.eval_on_selector_all(sel, TILE_JS)
-            except Exception:
-                break
-            if res and res[0].get("thumb"):
-                t["thumb"] = res[0]["thumb"]
-                t["thumb_best"] = res[0].get("thumb_best") or t.get("thumb_best", "")
-                break
-
-
-async def scrape_creator(page, path, need):
-    """one attempt: load profile, scroll-collect up to `need` new video tiles"""
-    if not await safe_goto(page, urljoin(BASE, path), SEL["tile"]):
-        return None
-    profile = await read_profile(page)
-    if ALL_VIDEOS:
-        pc = post_total(profile)
-        need = pc + 5 if pc is not None else 10**9
-    tile_sel = ".ProfileGifList .tileItem" if await page.locator(".ProfileGifList .tileItem").count() else SEL["tile"]
-    tiles = await collect_items(page, tile_sel, TILE_JS, key="id",
-                                enough=need, label=path.rsplit("/", 1)[-1])
-    await hydrate_thumbs(page, tiles)
-    return profile, tiles
-
-
-# ================= STEP 3: /watch/ page (optional) =================
-async def watch_details(page, url):
-    await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-    await page.wait_for_timeout(1500)
-    return await page.evaluate("""() => ({
-        title: document.querySelector('meta[property="og:title"]')?.content || document.title || '',
-        desc: document.querySelector('meta[property="og:description"]')?.content
-              || document.querySelector('meta[name="description"]')?.content || '',
-        time: document.querySelector('time')?.getAttribute('datetime') || ''
-    })""")
-
-
-# ================= STEP 4: API metadata + downloads + Mega upload =================
-# RedGifs media links are tied to the IP + User-Agent that asked the API for them,
-# so the API call and the download both use the same requests.Session (same UA, same IP).
-def _session():
-    sess = requests.Session()
-    sess.headers.update({"User-Agent": UA,
-                         "Referer": "https://www.redgifs.com/",
-                         "Origin": "https://www.redgifs.com"})
-    return sess
-
-
-def _api_token(sess):
-    r = sess.get(f"{RG_API}/auth/temporary", timeout=30)
-    r.raise_for_status()
-    return r.json()["token"]
-
-
-def _api_gif(sess, token, vid):
-    """returns (gif dict, token) - refreshes the token once if it expired"""
+def download_api(video_id, path):
+    """Same method as scrape.py: RedGifs media links are tied to the IP + User-Agent that asked
+    the API for them, so token, gif lookup and file download share ONE requests.Session."""
+    s = _rg_session()
+    token = s.get(f"{RG_API}/auth/temporary", timeout=30).json()["token"]
+    gif = None
     for attempt in range(3):
-        r = sess.get(f"{RG_API}/gifs/{vid.lower()}",
-                     headers={"Authorization": f"Bearer {token}"}, timeout=30)
-        if r.status_code == 401:
-            token = _api_token(sess)
-            continue
+        r = s.get(f"{RG_API}/gifs/{video_id.lower()}", headers={"Authorization": f"Bearer {token}"}, timeout=30)
         if r.status_code == 429:
-            time.sleep(10 * (attempt + 1))
-            continue
+            time.sleep(10 * (attempt + 1)); continue
         r.raise_for_status()
-        return r.json()["gif"], token
-    raise RuntimeError("API kept refusing (401/429)")
-
-
-def _fetch_file(sess, url, dest):
-    tmp = dest + ".part"
-    with sess.get(url, stream=True, timeout=120) as r:
+        gif = r.json()["gif"]; break
+    if not gif:
+        raise RuntimeError("RedGifs API refused (429)")
+    urls = gif.get("urls") or {}
+    url = urls.get("hd") or urls.get("sd")
+    if not url:
+        raise RuntimeError("no hd/sd url in API response")
+    tmp = path + ".part"
+    with s.get(url, stream=True, timeout=180) as r:
         r.raise_for_status()
         with open(tmp, "wb") as f:
             for chunk in r.iter_content(1 << 20):
                 f.write(chunk)
-    os.replace(tmp, dest)
+    os.replace(tmp, path)
+    log(f"downloaded via API: {os.path.getsize(path) / 1e6:.1f} MB")
 
 
-def _ext(url, default):
-    return os.path.splitext(urlparse(url).path)[1] or default
+def download_ytdlp(url, path):
+    r = subprocess.run(["yt-dlp", "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b", "--merge-output-format", "mp4",
+                        "--no-playlist", "-o", path, url], capture_output=True, text=True, timeout=600)
+    if r.returncode != 0 or not os.path.exists(path):
+        raise RuntimeError("yt-dlp failed: " + (r.stderr or r.stdout)[-300:])
+    log(f"downloaded via yt-dlp: {os.path.getsize(path) / 1e6:.1f} MB")
 
 
-def mega_push(with_xlsx=True):
-    """Move downloaded files to MEGA_REMOTE (keeps creator sub-folders) and copy the workbook."""
-    if not MEGA_REMOTE:
-        return
-    if not shutil.which("rclone"):
-        print("  MEGA_REMOTE is set but rclone is not installed - skipping upload")
-        return
-    flags = ["--retries", "5", "--low-level-retries", "10"]
-    if os.path.isdir(DOWNLOAD_DIR):
-        subprocess.run(["rclone", "move", DOWNLOAD_DIR, MEGA_REMOTE, "--transfers", "2",
-                        "--delete-empty-src-dirs", *flags], check=False)
-    if with_xlsx and os.path.exists(XLSX):
-        subprocess.run(["rclone", "copyto", XLSX, f"{MEGA_REMOTE}/{os.path.basename(XLSX)}", *flags],
-                       check=False)
+def download(v):
+    for old in glob.glob("videos/*"):
+        os.remove(old)
+    path = f"videos/{v['video_id']}.mp4"
+    try:
+        download_api(v["video_id"], path)
+    except Exception as e:
+        log("API download failed (" + str(e)[:100] + ") -> trying yt-dlp")
+        download_ytdlp(v["watch_url"], path)
+    if os.path.getsize(path) > MAX_BYTES:
+        small = path + ".small.mp4"
+        subprocess.run(["ffmpeg", "-y", "-i", path, "-vf", "scale=-2:720", "-c:v", "libx264", "-crf", "30",
+                        "-c:a", "aac", "-b:a", "96k", small], capture_output=True, timeout=900)
+        if os.path.exists(small) and os.path.getsize(small) < MAX_BYTES:
+            os.replace(small, path)
+        else:
+            raise RuntimeError("video larger than 100 MB even after re-encode")
+    return path
 
 
-def download_all():
-    """For every row still missing something: fetch description/hashtags from the API and
-    download the video + thumbnail. Safe to re-run - the workbook records what is done
-    (filenames, meta_checked). Files are uploaded to Mega every few videos.
-    In seed mode only the seeded creators are processed (single-creator runs)."""
-    if not (DOWNLOAD_VIDEOS or DOWNLOAD_THUMBS or ENRICH_META) or videos.empty:
-        return
-    unfreeze()
-    sess, token = _session(), None
-    # seed mode -> restrict downloads to the usernames listed in SEED
-    only = {u.rsplit("/", 1)[-1].lower() for u in paths_from_seed()} if MODE == "seed" else None
-    rows = []
-    for idx in videos.index:
-        if only and videos.at[idx, "creator_path"].rsplit("/", 1)[-1].lower() not in only:
-            continue
-        need_v = DOWNLOAD_VIDEOS and not videos.at[idx, "video_file"]
-        need_t = DOWNLOAD_THUMBS and not videos.at[idx, "thumbnail_file"]
-        need_m = ENRICH_META and not videos.at[idx, "meta_checked"]
-        if need_v or need_t or need_m:
-            rows.append((idx, need_v, need_t, need_m))
-    print(f"\nAPI/download pass for {len(rows)} videos -> {DOWNLOAD_DIR}/ {('-> ' + MEGA_REMOTE) if MEGA_REMOTE else ''}")
-
-    for n, (idx, need_v, need_t, need_m) in enumerate(rows, 1):
-        row = videos.loc[idx]
-        vid = row["video_id"]
-        cdir = os.path.join(DOWNLOAD_DIR, row["creator_path"].rsplit("/", 1)[-1])
-        gif = {}
-        try:
-            if token is None:
-                token = _api_token(sess)
-            gif, token = _api_gif(sess, token, vid)
-        except Exception as e:
-            print(f"  [{n}/{len(rows)}] {vid}: API failed ({str(e)[:80]})")
-        urls = gif.get("urls") or {}
-
-        if need_m and gif:
-            desc = (gif.get("description") or "").strip()
-            tags = [t for t in (gif.get("tags") or []) if t]
-            api_tags = " ".join("#" + re.sub(r"\W+", "", t.lower()) for t in tags)
-            if desc and not videos.at[idx, "description"]:
-                videos.at[idx, "description"] = desc
-            merged = set((videos.at[idx, "hashtags"] + " " + api_tags + " " + tags_from(desc)).split())
-            videos.at[idx, "hashtags"] = " ".join(sorted(merged))
-            videos.at[idx, "meta_checked"] = "1"
-
-        if need_v:
-            vurl = urls.get("hd") or urls.get("sd")
-            if vurl:
-                os.makedirs(cdir, exist_ok=True)
-                dest = os.path.join(cdir, vid + _ext(vurl, ".mp4"))
-                try:
-                    if not os.path.exists(dest):
-                        _fetch_file(sess, vurl, dest)
-                    videos.at[idx, "video_file"] = os.path.basename(dest)
-                except Exception as e:
-                    print(f"  [{n}/{len(rows)}] {vid}: video failed ({str(e)[:80]})")
-
-        if need_t:
-            for turl in (urls.get("poster"), row["thumbnail_full_url"], urls.get("thumbnail")):
-                if not turl:
-                    continue
-                os.makedirs(cdir, exist_ok=True)
-                dest = os.path.join(cdir, vid + "-poster" + _ext(turl, ".jpg"))
-                try:
-                    if not os.path.exists(dest):
-                        _fetch_file(sess, turl, dest)
-                    videos.at[idx, "thumbnail_file"] = os.path.basename(dest)
-                    break
-                except Exception as e:
-                    print(f"  [{n}/{len(rows)}] {vid}: thumbnail failed ({str(e)[:80]})")
-
-        if n % 10 == 0 or n == len(rows):
-            save()
-            mega_push()
-            print(f"  processed {n}/{len(rows)}")
-        time.sleep(DOWNLOAD_DELAY)
-    save()
-    mega_push()
+def push_video(path):
+    adb("shell", "rm", "-rf", "/sdcard/Movies/*", "/sdcard/DCIM/*", "/sdcard/Download/*.mp4")
+    adb("shell", "mkdir", "-p", "/sdcard/Movies")
+    adb("push", path, "/sdcard/Movies/post.mp4", timeout=300)
+    adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file:///sdcard/Movies/post.mp4")
+    time.sleep(4)
 
 
-# ================= API SCRAPER (default; no browser needed) =================
-class RG:
-    """Tiny RedGifs API client: temporary token, retry on 401/429, same UA/IP for everything."""
-    def __init__(self):
-        self.s = _session()
-        self.token = None
+def cleanup():
+    """temporary files are deleted after every video (posted or failed)"""
+    for f in glob.glob("videos/*"):
+        try: os.remove(f)
+        except OSError: pass
+    adb("shell", "rm", "-f", "/sdcard/Movies/post.mp4")
+    adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file:///sdcard/Movies/post.mp4")
 
-    def get(self, path, **params):
-        last = None
-        for attempt in range(4):
-            if not self.token:
-                self.token = _api_token(self.s)
-            url = path if path.startswith("http") else f"{RG_API}{path}"
-            r = self.s.get(url, params=params, timeout=30,
-                           headers={"Authorization": f"Bearer {self.token}"})
-            if r.status_code == 401:
-                self.token = None
-                continue
-            if r.status_code == 429:
-                time.sleep(10 * (attempt + 1))
-                continue
-            if r.status_code >= 400:
-                last = f"HTTP {r.status_code}: {r.text[:150]}"
+
+# ---------------------------------------------------------------- the actual post
+def composer_nodes(root):
+    """Only the nodes INSIDE the composer screen (descendants of composePostView in the UI tree).
+    The home feed stays in the tree behind it, so feed text must never be matched."""
+    if root is None:
+        return []
+    comp = next((n for n in root.iter("node") if "composePostView" in (n.get("resource-id") or "")), None)
+    if comp is None:
+        return []
+    return [n for n in comp.iter("node") if n is not comp]
+
+
+def comp_find(root, pat, fields=("text", "content-desc", "resource-id"), skip_edit=True):
+    rx = re.compile(pat, re.I)
+    return [n for n in composer_nodes(root)
+            if not (skip_edit and "EditText" in (n.get("class") or ""))
+            and any(rx.search(n.get(f) or "") for f in fields)]
+
+
+def pick_file_in_picker(idx):
+    """Android 'Recent' file picker (com.google.android.documentsui). Tap the ROW of post.mp4.
+    (Tapping the small 'Preview the file post.mp4' icon only opens a preview - that was the old bug.)"""
+    hits = wait_for(r"^post\.mp4$|icon_thumbnail|documentsui:id/item_root", 25, fields=("text", "resource-id"))
+    if not hits:
+        root = snap(f"fail_{idx}_picker")
+        list_buttons(root)
+        raise RuntimeError("file picker shows no post.mp4")
+    snap(f"step_{idx}_3_picker")
+    pick = (next((n for n in hits if (n.get("text") or "").lower() == "post.mp4"), None)
+            or next((n for n in hits if "item_root" in (n.get("resource-id") or "")), None) or hits[0])
+    log("picking file:", pick.get("text") or pick.get("resource-id"))
+    tap(pick)
+    for attempt in range(3):                      # some pickers need an extra confirm
+        time.sleep(3)
+        root = dump()
+        if not find(root, r"documentsui|providers\.media", fields=("resource-id", "package")):
+            return                                # picker closed -> file was chosen
+        confirm = find(root, r"^(open|select|done|add)$|action_menu_select|button_add", fields=("text", "content-desc", "resource-id"))
+        if confirm:
+            log("confirming selection:", confirm[0].get("text") or confirm[0].get("resource-id"))
+            tap(confirm[0])
+        else:                                     # multi-select mode: long-press selects, then confirm
+            x, y = center(pick)
+            adb("shell", "input", "swipe", str(x), str(y), str(x), str(y), "800")
+    root = snap(f"fail_{idx}_picker_stuck")
+    list_buttons(root)
+    raise RuntimeError("file picker did not close after selecting post.mp4")
+
+
+def post_one(v, idx):
+    caption = build_caption(v["title"], v["description"], v["hashtags"])
+    log("caption:", repr(caption[:120]))
+    path = download(v)
+    push_video(path)
+    adb("shell", "am", "force-stop", PKG)
+    adb("shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1")
+    time.sleep(6)
+
+    # home screen: FAB (id composeFAB, desc 'New post') or the 'Compose new post' bar
+    fab = wait_for(r"composeFAB|^New post$|^Compose new post$", 45, fields=("content-desc", "resource-id"))
+    if not fab:
+        snap(f"fail_{idx}_home")
+        raise RuntimeError("home screen / New post button not found")
+    tap(fab[0]); time.sleep(3)
+
+    box = wait_for(r"composerTextInput", 20, fields=("resource-id",))
+    if not box:
+        snap(f"fail_{idx}_composer")
+        raise RuntimeError("composer text box not found")
+    snap(f"step_{idx}_1_composer")
+    tap(box[0]); time.sleep(1)
+    type_text(caption)
+    time.sleep(1)
+
+    media = wait_for(r"openMediaBtn|^Add media to post$", 15, fields=("resource-id", "content-desc"))
+    if not media:
+        root = snap(f"fail_{idx}_toolbar")
+        list_buttons(root)
+        raise RuntimeError("'Add media to post' button not found")
+    snap(f"step_{idx}_2_composer_typed")
+    tap(media[0]); time.sleep(3)
+
+    pick_file_in_picker(idx)
+
+    # back in the composer: the video MUST be attached before Post is pressed, otherwise the post
+    # would go out as text only. Attached = media button disabled, or a video/remove control shows.
+    end, attached = time.time() + 90, False
+    while time.time() < end:
+        root = dump()
+        if composer_nodes(root):
+            mb = comp_find(root, r"openMediaBtn", fields=("resource-id",))
+            vid = comp_find(root, r"remove.{0,15}(video|media)|^video\b|video preview|play video|\.mp4")
+            if (mb and mb[0].get("enabled") == "false") or vid:
+                attached = True
                 break
-            return r.json()
-        raise RuntimeError(last or "API refused (401/429)")
+        time.sleep(2)
+    if not attached:
+        root = snap(f"fail_{idx}_not_attached")
+        list_buttons(root)
+        raise RuntimeError("video did not attach to the composer")
+    log("video attached")
+
+    # wait for video processing, then the Publish button is enabled
+    end, post_btn = time.time() + 300, None
+    while time.time() < end:
+        root = dump()
+        busy = comp_find(root, r"processing|uploading|compressing")
+        pb = comp_find(root, r"composerPublishBtn", fields=("resource-id",))
+        if pb and pb[0].get("enabled") == "true" and not busy:
+            post_btn = pb[0]; break
+        time.sleep(3)
+    if not post_btn:
+        root = snap(f"fail_{idx}_notready")
+        list_buttons(root)
+        raise RuntimeError("Post button never became ready (video still processing or rejected)")
+    snap(f"step_{idx}_4_before_post")
+    tap(post_btn)
+
+    # success = the composer screen is gone; failure = an error message INSIDE the composer
+    err_pat = r"something went wrong|couldn't|could not|verify your email|failed to|upload failed|too large|too long|not allowed"
+    end = time.time() + 180
+    while time.time() < end:
+        time.sleep(4)
+        root = dump()
+        if not composer_nodes(root):
+            snap(f"step_{idx}_5_posted")
+            return
+        err = comp_find(root, err_pat)
+        if err:
+            snap(f"fail_{idx}_error")
+            raise RuntimeError("Bluesky error after Post: " + (err[0].get("text") or err[0].get("content-desc") or "")[:120])
+    snap(f"fail_{idx}_timeout")
+    raise RuntimeError("composer did not close after Post")
 
 
-PROFILE_CACHE = {}
+def main():
+    if not USER:
+        log("BSKY_USER not set"); return 1
+    for p in ("READ_MEDIA_VIDEO", "READ_MEDIA_IMAGES", "READ_EXTERNAL_STORAGE", "POST_NOTIFICATIONS"):
+        adb("shell", "pm", "grant", PKG, f"android.permission.{p}")
 
+    creator, vids = sheets.creator_for(USER)
+    if not creator:
+        log(f"{USER}: no creator with unposted videos available - nothing to post"); return 0
+    if MAX_VIDEOS:
+        vids = vids[:MAX_VIDEOS]
+    log(f"{USER}: creator {creator}, {len(vids)} video(s) to post")
 
-def api_discover(rg, need):
-    paths, page = [], 1
-    order = CREATOR_ORDER
-    while len(paths) < need + 10 and page <= 30:
+    summary = {"user": USER, "creator": creator, "posted": 0, "failed": 0}
+    for i, v in enumerate(vids, 1):
+        log(f"[{i}/{len(vids)}] {v['video_id']} {v['watch_url']}")
         try:
-            data = rg.get("/creators/search", page=page, order=order)
+            post_one(v, i)
+            sheets.set_video_status(v["video_id"], creator, "posted", v.get("_row"))
+            summary["posted"] += 1
+            log("POSTED")
         except Exception as e:
-            if order != "latest":
-                print(f"  creators order '{order}' failed ({str(e)[:80]}) -> trying 'latest'")
-                order = "latest"
-                continue
-            print("  creator discovery failed:", str(e)[:120])
-            break
-        items = data.get("items") or data.get("creators") or []
-        if not items:
-            break
-        for it in items:
-            if it.get("username"):
-                PROFILE_CACHE[it["username"].lower()] = it
-                paths.append(f"/users/{it['username']}")
-        if page >= (data.get("pages") or page):
-            break
-        page += 1
-        time.sleep(0.5)
-    return paths
-
-
-def get_creator_paths_api(rg):
-    need = TARGET_CREATORS - len(creators)
-    if MODE != "seed" and need <= 0:
-        print("creator target already met")
-        return
-    if MODE == "discover":
-        paths = api_discover(rg, need)
-        if len(paths) < need:
-            print("API discovery found too few -> adding saved HTML, then SEED")
-            paths += paths_from_html(LIST_HTML) + paths_from_seed()
-    elif MODE == "html":
-        paths = paths_from_html(LIST_HTML)
-    else:
-        paths = paths_from_seed()
-    add_creator_paths(paths)
-
-
-def _profile_from(u, username):
-    links = []
-    for l in (u.get("links") or []):
-        links.append((l.get("url") or l.get("title") or "") if isinstance(l, dict) else str(l))
-
-    def num(*keys):
-        for k in keys:
-            if u.get(k) is not None:
-                return str(u[k])
-        return ""
-    return {
-        "display_name": u.get("name") or username,
-        "verified": "yes" if u.get("verified") else "no",
-        "avatar_url": u.get("profileImageUrl") or u.get("profile_image_url") or "",
-        "bio": (u.get("description") or "").strip(),
-        "post_count": num("publishedGifs", "gifs"),
-        "followers": num("followers"),
-        "views": num("views"),
-        "links": " | ".join(x for x in links if x),
-    }
-
-
-def api_profile(rg, username, search_users=None):
-    """Try several sources, newest-style first; never raises (a missing profile must not block videos)."""
-    sources = []
-    cached = PROFILE_CACHE.get(username.lower())
-    if cached:
-        sources.append(("creator list", cached))
-    for u in (search_users or []):
-        if (u.get("username") or "").lower() == username.lower():
-            sources.append(("video search", u))
-    for label, url in (("v2", f"/users/{username}"), ("v1", f"https://api.redgifs.com/v1/users/{username}")):
-        try:
-            data = rg.get(url)
-            sources.append((label, data.get("user") or data))
-        except Exception as e:
-            print(f"  profile endpoint {label} failed: {str(e)[:70]}")
-    for label, u in sources:
-        if u and (u.get("name") or u.get("username")):
-            print(f"  profile from {label}")
-            return _profile_from(u, username)
-    print("  no profile data found - continuing with videos only")
-    return _profile_from({}, username)
-
-
-def api_user_gifs(rg, username, limit):
-    """newest first; limit=None -> every page. returns (gifs, users-list-from-first-page)"""
-    out, users, page = [], [], 1
-    while True:
-        data = rg.get(f"/users/{username}/search", page=page, count=80, order="recent", type="g")
-        gifs = data.get("gifs") or []
-        if page == 1:
-            users = data.get("users") or []
-        out += gifs
-        pages = data.get("pages") or 1
-        print(f"  {username}: page {page}/{pages} -> {len(out)} gifs")
-        if not gifs or page >= pages or (limit and len(out) >= limit):
-            break
-        page += 1
-        time.sleep(0.5)
-    return (out[:limit] if limit else out), users
-
-
-def run_api(pending, rg):
-    global videos
-    for path in pending:
-        username = path.rsplit("/", 1)[-1]
-        print("->", path)
-        i = creators.index[creators.creator_path == path][0]
-
-        have = int((videos["creator_path"] == path).sum())
-        want = None if ALL_VIDEOS else MAX_VIDEOS
-        try:
-            gifs, users = api_user_gifs(rg, username, None if want is None else want + have)
-        except Exception as e:
-            msg = str(e)
-            print("  gif list failed:", msg[:150])
-            if "404" in msg:                       # creator no longer exists
-                creators.at[i, "status"] = "missing"
-                save()
-            continue
-
-        profile = api_profile(rg, username, users)
-        for k, v in profile.items():
-            if v or not creators.at[i, k]:
-                creators.at[i, k] = v
-
-        known = set(videos["video_id"])
-        added = 0
-        for g in gifs:
-            gid = g.get("id")
-            if not gid or gid in known:
-                continue
-            if want is not None and have + added >= want:
-                break
-            desc = (g.get("description") or "").strip()
-            tags = [t for t in (g.get("tags") or []) if t]
-            hashtags = set("#" + re.sub(r"\W+", "", t.lower()) for t in tags) | set(tags_from(desc).split())
-            urls = g.get("urls") or {}
-            created = g.get("createDate")
-            uploaded = ""
-            if isinstance(created, (int, float)):
-                uploaded = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created))
-            poster = urls.get("poster") or ""
-            videos.loc[len(videos)] = [path, gid, (g.get("title") or "").strip(), desc,
-                                       " ".join(sorted(h for h in hashtags if len(h) > 1)),
-                                       f"https://www.redgifs.com/watch/{gid}", poster, uploaded,
-                                       "", "", "1"]
-            known.add(gid)
-            added += 1
-        unfreeze()
-
-        total = have + added
-        expected = target_for(post_total(profile))
-        exhausted = want is None or len(gifs) < want + have      # API had no more videos to give
-        creators.at[i, "status"] = "done" if (expected is None or total >= expected or exhausted) else "partial"
-        save()
-        print(f"  {creators.at[i, 'status']}: {total} videos (posts on profile: {profile['post_count'] or '?'})")
-
-
-# ================= RUN =================
-def compute_pending():
-    def bad_thumb_mask():
-        return videos["thumbnail_full_url"].map(is_bad_url)
-
-    need_fix = set(videos.loc[bad_thumb_mask(), "creator_path"])
-
-    def needs_more(path):
-        row = creators.loc[creators.creator_path == path].iloc[0]
-        have = int((videos["creator_path"] == path).sum())
-        tgt = target_for(post_total(row))
-        return tgt is not None and have < tgt
-
-    def status_of(p):
-        return creators.loc[creators.creator_path == p, "status"].iloc[0]
-
-    pending = [p for p in creators["creator_path"]
-               if status_of(p) != "missing"
-               and (status_of(p) != "done" or p in need_fix or needs_more(p))]
-    if MODE == "seed":                      # seed mode = only the creators you listed
-        wanted = set(paths_from_seed())
-        pending = [p for p in pending if p in wanted]
-    print("creators to process:", len(pending))
-    return pending
-
-
-async def run_browser(pending):
-    global creators, videos
-    def bad_thumb_mask():
-        return videos["thumbnail_full_url"].map(is_bad_url)
-
-    async with async_playwright() as p:
-        b, page = await new_page(p)
-        for path in pending:
-            print("->", path)
-            i = creators.index[creators.creator_path == path][0]
-            collected, profile, all_tiles = {}, None, {}
-
-            for attempt in range(1, ATTEMPTS + 1):
-                have = int((videos["creator_path"] == path).sum())
-                if profile:
-                    tgt = target_for(post_total(profile))
-                    if tgt is not None and have + len(collected) >= tgt:
-                        break
-                result = await scrape_creator(page, path, need=10**9 if ALL_VIDEOS else MAX_VIDEOS + 10)
-                if result is None:
-                    print(f"  attempt {attempt}/{ATTEMPTS}: page did not load")
-                    continue
-                profile, tiles = result
-                for t in tiles:
-                    if t["id"]:
-                        all_tiles[t["id"]] = t
-                known = set(videos["video_id"])
-                for t in tiles:
-                    if t["id"] and t["id"] not in known:
-                        collected.setdefault(t["id"], t)
-
-                expected = target_for(post_total(profile))
-                if expected is None or have + len(collected) >= expected:
-                    break                      # unknown total (all-mode): one full scroll is all we can do
-                print(f"  attempt {attempt}/{ATTEMPTS}: {have + len(collected)}/{expected} -> retrying")
-
-            if not profile:
-                print("  skipped (never loaded)")
-                continue
-            for k, v in profile.items():
-                creators.at[i, k] = v
-
-            # backfill thumbnails that were saved empty / as the site URL on earlier runs
-            mask = (videos["creator_path"] == path) & bad_thumb_mask()
-            for idx in videos.index[mask]:
-                t = all_tiles.get(videos.at[idx, "video_id"])
-                if t and t.get("thumb"):
-                    videos.at[idx, "thumbnail_full_url"] = await full_thumb(page.context.request, t)
-
-            have = int((videos["creator_path"] == path).sum())
-            todo = list(collected.values())
-            if not ALL_VIDEOS:
-                todo = todo[:max(0, MAX_VIDEOS - have)]
-            for t in todo:
-                watch_url = urljoin(BASE, t["href"] or f"/watch/{t['id']}")
-                label = t.get("label") or ""
-                m = re.search(r"uploaded by .+? on (.+)$", label)
-                uploaded = m.group(1) if m else ""
-                title = re.sub(r"\s*uploaded by .*$", "", label).replace(t["id"], "").strip()
-                desc = ""
-                if FETCH_WATCH_PAGE:
-                    try:
-                        d = await watch_details(page, watch_url)
-                        title, desc = d["title"] or title, d["desc"]
-                        uploaded = d["time"] or uploaded
-                    except Exception as e:
-                        print("  watch page skipped:", t["id"], str(e)[:80])
-                    await page.wait_for_timeout(1200)
-
-                full = await full_thumb(page.context.request, t)
-                videos.loc[len(videos)] = [path, t["id"], title, desc,
-                                           tags_from(f"{title} {desc}"),
-                                           watch_url, full, uploaded, "", "", ""]
-            unfreeze()
-
-            total = have + len(todo)
-            expected = target_for(post_total(profile))
-            creators.at[i, "status"] = "done" if (expected is None or total >= expected) else "partial"
-            save()
-            print(f"  {creators.at[i, 'status']}: {total} videos (posts on profile: {profile['post_count'] or '?'})")
-        await b.close()
-
-
-async def run():
-    global creators, videos
-    if RESET_STATUS:
-        creators["status"] = "pending"
-        save()
-
-    if SCRAPER == "api":
-        rg = RG()
-        await asyncio.to_thread(get_creator_paths_api, rg)
-        pending = compute_pending()
-        await asyncio.to_thread(run_api, pending, rg)
-    else:
-        await get_creator_paths()
-        pending = compute_pending()
-        await run_browser(pending)
-
-    await asyncio.to_thread(download_all)
-    await asyncio.to_thread(mega_push)
-
-    print("\nfinished. creators:", len(creators), "| videos:", len(videos))
-    if len(videos):
-        print(videos.groupby("creator_path").size())
+            log("FAILED:", e)
+            sheets.set_video_status(v["video_id"], creator, "failed", v.get("_row"))
+            summary["failed"] += 1
+        finally:
+            cleanup()
+    json.dump(summary, open(f"{OUT}/post_summary.json", "w"))
+    log("summary", summary)
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    sys.exit(main())
